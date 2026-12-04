@@ -7,7 +7,10 @@ import chimp.protocol.{Implementation, ProtocolVersion}
 import chimp.server.transport.SecuredServerStreamingHttpTransport
 import chimp.server.{
   McpServer,
+  McpServerHeaderHttpTests,
+  McpServerInputRequiredHttpTests,
   McpServerStreamingTests,
+  McpServerSubscriptionHttpTests,
   McpServerTests,
   SecuredMcpServer,
   SecuredMcpServerStreamingTests,
@@ -26,11 +29,15 @@ import sttp.tapir.server.ServerEndpoint
 import zio.http.Server
 import zio.{Scope, Task, ZIO}
 
+import java.net.URI
 import scala.concurrent.Future
 
 class ZioMcpServerHttpSpec
     extends McpServerTests[Task]
     with McpServerStreamingTests[Task]
+    with McpServerSubscriptionHttpTests[Task]
+    with McpServerInputRequiredHttpTests[Task]
+    with McpServerHeaderHttpTests[Task]
     with SecuredMcpServerTests[Task]
     with SecuredMcpServerStreamingTests[Task]
     with ZioToFuture:
@@ -45,6 +52,20 @@ class ZioMcpServerHttpSpec
   )(test: BidirectionalMcpClient[Task] => Task[Assertion]): Future[Assertion] =
     withHttpServer(ZioServerHttpTransport(List("mcp")).serve(server), Nil): transport =>
       McpClient.bidirectional(transport, clientInfo, protocolVersion = clientProtocolVersion).flatMap(test)
+
+  override protected def withStreamingHttpEndpoint(server: StreamingMcpServer[Task])(test: URI => Assertion): Future[Assertion] =
+    withEndpointUri(ZioServerHttpTransport(List("mcp")).serve(server))(test)
+
+  override protected def withHttpEndpoint(server: McpServer[Task])(test: URI => Assertion): Future[Assertion] =
+    withEndpointUri(server.endpoint(List("mcp")))(test)
+
+  private def withEndpointUri(endpoint: ServerEndpoint[ZioStreams & WebSockets, Task])(test: URI => Assertion): Future[Assertion] =
+    toFuture:
+      val routes = ZioHttpInterpreter().toHttp(endpoint)
+      (for
+        port <- Server.install(routes)
+        result <- ZIO.attemptBlocking(test(URI.create(s"http://localhost:$port/mcp")))
+      yield result).provide(Server.defaultWithPort(0))
 
   override protected def withSecuredServer(
       server: SecuredMcpServer[Task, String, String, User],
