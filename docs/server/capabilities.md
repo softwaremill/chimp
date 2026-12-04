@@ -62,7 +62,7 @@ A modern request carries all of these in `_meta`. The server keeps no state betw
 
 `serverLogicWithContext` gives the context to tools, prompts, resources and resource templates on every server. `streamingServerLogic` and `securedStreamingServerLogic` give it too, because `StreamingServerContext` is a `ServerContext`.
 
-A tool that needs a client capability declares it with `withRequiredClientCapabilities`. If a modern request does not declare all of these capabilities in `_meta`, chimp rejects it before the logic runs, with `-32021` (MissingRequiredClientCapability), HTTP `400`, and the capabilities in `data.requiredCapabilities`. chimp compares the capabilities key by key, also in nested objects. A legacy request has no per-request capabilities, so chimp does not check it.
+A tool that needs a client capability declares it with `withRequiredClientCapabilities`. If a modern request does not declare all of these capabilities in `_meta`, chimp rejects it before the logic runs, with `-32021` (MissingRequiredClientCapability), HTTP `400`, and the missing capabilities in `data.requiredCapabilities`. chimp compares the capabilities key by key, also in nested objects. As the spec says, an empty `elicitation: {}` declares form mode only. A legacy request has no per-request capabilities, so chimp does not check it.
 
 ```scala mdoc:compile-only
 import chimp.server.*

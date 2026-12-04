@@ -831,21 +831,39 @@ class McpHandlerSpec extends AnyFlatSpec with Matchers:
   it should "serve a legacy call of a tool that needs a client capability" in:
     callSamplingTool(Json.obj()).statusCode shouldBe sttp.model.StatusCode.Ok
 
+  /** Calls a tool that needs `required`, from a modern client that declares `declared`. */
+  private def callNeeding(required: ClientCapabilities, declared: Json): McpResponse =
+    val needy = tool("needy").withRequiredClientCapabilities(required).input[EchoInput].handle(in => ToolResult.text(in.message))
+    val meta = Json.obj(ProtocolMeta.ProtocolVersionKey -> Json.fromString("2026-07-28"), ProtocolMeta.ClientCapabilities -> declared)
+    val params =
+      Json.obj("name" -> Json.fromString("needy"), "arguments" -> Json.obj("message" -> Json.fromString("hi")), "_meta" -> meta)
+    val req: JSONRPCMessage = Request(method = "tools/call", params = Some(params), id = RequestId("needy"))
+    McpHandler(McpServer[Identity]().addTool(needy)).handleJsonRpc(req.asJson, Seq.empty)
+
+  private def reportedMissing(response: McpResponse): Option[Json] =
+    extractJsonFromResponse(response).hcursor.downField("error").downField("data").downField("requiredCapabilities").focus
+
   it should "check nested required client capabilities key by key" in:
-    val formTool = tool("needs_form")
-      .withRequiredClientCapabilities(ClientCapabilities(elicitation = Some(Json.obj("form" -> Json.obj()))))
-      .input[EchoInput]
-      .handle(in => ToolResult.text(in.message))
-    val formHandler = McpHandler(McpServer[Identity]().addTool(formTool))
-    def call(declared: Json): sttp.model.StatusCode =
-      val meta = Json.obj(ProtocolMeta.ProtocolVersionKey -> Json.fromString("2026-07-28"), ProtocolMeta.ClientCapabilities -> declared)
-      val params =
-        Json.obj("name" -> Json.fromString("needs_form"), "arguments" -> Json.obj("message" -> Json.fromString("hi")), "_meta" -> meta)
-      val req: JSONRPCMessage = Request(method = "tools/call", params = Some(params), id = RequestId("form"))
-      formHandler.handleJsonRpc(req.asJson, Seq.empty).statusCode
-    call(Json.obj("elicitation" -> Json.obj())) shouldBe sttp.model.StatusCode.BadRequest
+    val form = ClientCapabilities(elicitation = Some(Json.obj("form" -> Json.obj())))
+    def call(declared: Json) = callNeeding(form, declared).statusCode
     call(Json.obj("elicitation" -> Json.obj("url" -> Json.obj()))) shouldBe sttp.model.StatusCode.BadRequest
     call(Json.obj("elicitation" -> Json.obj("form" -> Json.obj(), "url" -> Json.obj()))) shouldBe sttp.model.StatusCode.Ok
+
+  it should "treat an empty elicitation capability as form mode only" in:
+    val form = ClientCapabilities(elicitation = Some(Json.obj("form" -> Json.obj())))
+    val url = ClientCapabilities(elicitation = Some(Json.obj("url" -> Json.obj())))
+    val emptyElicitation = Json.obj("elicitation" -> Json.obj())
+    callNeeding(form, emptyElicitation).statusCode shouldBe sttp.model.StatusCode.Ok
+    callNeeding(url, emptyElicitation).statusCode shouldBe sttp.model.StatusCode.BadRequest
+
+  it should "list only the missing client capabilities in the -32021 error" in:
+    val required = ClientCapabilities(
+      sampling = Some(Json.obj()),
+      elicitation = Some(Json.obj("form" -> Json.obj(), "url" -> Json.obj()))
+    )
+    val response = callNeeding(required, Json.obj("sampling" -> Json.obj(), "elicitation" -> Json.obj("form" -> Json.obj())))
+    response.statusCode shouldBe sttp.model.StatusCode.BadRequest
+    reportedMissing(response) shouldBe Some(Json.obj("elicitation" -> Json.obj("url" -> Json.obj())))
 
   it should "serve a request whose numeric id is beyond the Int range and echo the id" in:
     val json = parseJson("""{"jsonrpc":"2.0","id":1763561090000,"method":"tools/list"}""")

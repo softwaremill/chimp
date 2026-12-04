@@ -260,26 +260,45 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
       val headerError = Option.when(overHttp)(headerValidationError(method, params, headers, id))
       headerError.flatten.orElse(missingCapabilityError(method, params, meta, id))
 
-  /** A `-32021` with HTTP 400 when `tools/call` names a tool whose required client capabilities the request's `_meta` does not declare. */
+  /** A `-32021` with HTTP 400 when `tools/call` names a tool whose required client capabilities the request's `_meta` does not declare.
+    * `data.requiredCapabilities` lists only the missing capabilities.
+    */
   private def missingCapabilityError(method: String, params: Option[Json], meta: Option[Json], id: RequestId): Option[McpResponse] =
-    val declared = meta.flatMap(_.hcursor.downField(ProtocolMeta.ClientCapabilities).focus).getOrElse(Json.obj())
+    val declared = formOnlyElicitation(meta.flatMap(_.hcursor.downField(ProtocolMeta.ClientCapabilities).focus).getOrElse(Json.obj()))
     val required = Option
       .when(method == "tools/call")(params.flatMap(_.hcursor.get[String]("name").toOption))
       .flatten
       .flatMap(toolsByName.get)
       .flatMap(_.requiredClientCapabilities)
     required
-      .filterNot(capabilities => declares(declared, capabilities.asJson.deepDropNullValues))
-      .map: capabilities =>
-        val envelope: JSONRPCMessage = JSONRPCMessage.Error(id = id, error = ProtocolMeta.missingClientCapabilityError(capabilities))
-        logger.debug(s"Modern request rejected (id=$id): missing client capabilities ${capabilities.asJson.noSpaces}")
+      .map(capabilities => capabilities -> missing(declared, formOnlyElicitation(capabilities.asJson.deepDropNullValues)))
+      .filter((_, missingJson) => missingJson.asObject.exists(_.nonEmpty))
+      .map: (capabilities, missingJson) =>
+        val missingCapabilities = missingJson.as[ClientCapabilities].getOrElse(capabilities)
+        val envelope: JSONRPCMessage = JSONRPCMessage.Error(id = id, error = ProtocolMeta.missingClientCapabilityError(missingCapabilities))
+        logger.debug(s"Modern request rejected (id=$id): missing client capabilities ${missingJson.noSpaces}")
         McpResponse.JsonError(StatusCode.BadRequest, envelope.asJson)
 
-  /** Whether `declared` has every key of `required`, recursively for nested objects. */
-  private def declares(declared: Json, required: Json): Boolean =
-    required.asObject.forall(_.toList.forall { (key, value) =>
-      declared.asObject.flatMap(_(key)).exists(declaredValue => value.asObject.forall(_ => declares(declaredValue, value)))
+  /** The keys of `required` that `declared` does not have, recursively for nested objects. */
+  private def missing(declared: Json, required: Json): Json =
+    Json.fromFields(required.asObject.toList.flatMap(_.toList).flatMap { (key, value) =>
+      declared.asObject.flatMap(_(key)) match
+        case None                => Some(key -> value)
+        case Some(declaredValue) =>
+          value.asObject
+            .filter(_.nonEmpty)
+            .map(_ => missing(declaredValue, value))
+            .filter(_.asObject.exists(_.nonEmpty))
+            .map(key -> _)
     })
+
+  // the spec treats an empty `elicitation` capability as `{ "form": {} }`, for backwards compatibility
+  private def formOnlyElicitation(capabilities: Json): Json =
+    capabilities.hcursor
+      .downField("elicitation")
+      .withFocus(elicitation => if elicitation.asObject.exists(_.isEmpty) then Json.obj("form" -> Json.obj()) else elicitation)
+      .top
+      .getOrElse(capabilities)
 
   // SEP-2243: the body field that the `Mcp-Name` header must mirror, per method
   private val nameFields: Map[String, String] = Map("tools/call" -> "name", "prompts/get" -> "name", "resources/read" -> "uri")
