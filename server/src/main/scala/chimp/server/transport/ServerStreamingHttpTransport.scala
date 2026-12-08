@@ -31,7 +31,7 @@ abstract class ServerStreamingHttpTransport[F[_], Caps](path: List[String]) exte
   /** The stream of an accepted `subscriptions/listen` request. It opens the subscription when the stream starts, and cancels it when the
     * client closes the stream. The server ends it by closing the subscription's output.
     */
-  private[server] def subscriptionStream(listen: ListenRequest): EventStream
+  private[server] def subscriptionStream(listen: ListenRequest[F]): EventStream
 
   final def serve(server: StreamingMcpServer[F]): ServerEndpoint[Caps, F] =
     val handler = new McpHandler[F, StreamingServerContext[F]](server, canListen = true)

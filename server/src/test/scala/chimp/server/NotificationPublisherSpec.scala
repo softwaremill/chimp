@@ -24,7 +24,7 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
   private val textResource = resource("test://a").name("a").handle(() => Right(Nil))
   private val greet = prompt("greet").handle(_ => GetPromptResult(messages = Nil))
 
-  private def fullServer(publisher: NotificationPublisher): StreamingMcpServer[Identity] =
+  private def fullServer(publisher: NotificationPublisher[Identity]): StreamingMcpServer[Identity] =
     McpServer[Identity]()
       .addTool(noop)
       .addResource(textResource)
@@ -54,7 +54,7 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
       .toOption
       .get
 
-  private class RecordingOutput extends SubscriptionOutput:
+  private class RecordingOutput extends SubscriptionOutput[Identity]:
     val messages: ListBuffer[Json] = ListBuffer.empty
     var closed = false
     def send(message: Json): Unit = messages += message
@@ -65,7 +65,7 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
     message.hcursor.downField("params").downField("_meta").downField(ProtocolMeta.SubscriptionId).focus
 
   "a server with a publisher on a streaming transport" should "advertise list changes and subscribe to modern clients only" in:
-    val handler = McpHandler(fullServer(NotificationPublisher()), canListen = true)
+    val handler = McpHandler(fullServer(NotificationPublisher[Identity]()), canListen = true)
     val modern = capabilities(handler, "server/discover")
     modern.tools.flatMap(_.listChanged) shouldBe Some(true)
     modern.prompts.flatMap(_.listChanged) shouldBe Some(true)
@@ -76,7 +76,8 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
     legacy.resources.flatMap(_.subscribe) shouldBe Some(true)
 
   it should "acknowledge only the notification types it can send" in:
-    val handler = McpHandler(McpServer[Identity]().addTool(noop).withPublisher(NotificationPublisher()).streaming, canListen = true)
+    val handler =
+      McpHandler(McpServer[Identity]().addTool(noop).withPublisher(NotificationPublisher[Identity]()).streaming, canListen = true)
     val filter =
       Json.obj("toolsListChanged" -> true.asJson, "promptsListChanged" -> true.asJson, "resourceSubscriptions" -> List("x").asJson)
     val accepted = handler.listenRequest(listen(RequestId(7), filter), Nil)
@@ -84,12 +85,12 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
     accepted.map(_.filter) shouldBe Some(SubscriptionFilter(toolsListChanged = Some(true)))
 
   it should "not take a legacy subscriptions/listen request as a subscription" in:
-    val handler = McpHandler(fullServer(NotificationPublisher()), canListen = true)
+    val handler = McpHandler(fullServer(NotificationPublisher[Identity]()), canListen = true)
     val legacyListen = request("subscriptions/listen", RequestId(1), Json.obj("notifications" -> Json.obj()))
     handler.listenRequest(legacyListen, Nil) shouldBe None
 
   "a server with a publisher on the sync HTTP transport" should "advertise no list changes and answer subscriptions/listen with -32601" in:
-    val handler = McpHandler(fullServer(NotificationPublisher()))
+    val handler = McpHandler(fullServer(NotificationPublisher[Identity]()))
     val modern = capabilities(handler, "server/discover")
     modern.tools.flatMap(_.listChanged) shouldBe Some(false)
     modern.resources.flatMap(_.subscribe) shouldBe Some(false)
@@ -100,7 +101,7 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
     response.body.flatMap(_.hcursor.downField("error").get[Int]("code").toOption) shouldBe Some(JSONRPCErrorCodes.MethodNotFound.code)
 
   "a subscription" should "start with the acknowledgement and carry the subscription id on every message" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[Identity]()
     val output = RecordingOutput()
     val _ = publisher.open(RequestId(3), SubscriptionFilter(toolsListChanged = Some(true)), output)
     publisher.toolsListChanged()
@@ -110,10 +111,10 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
       Right(SubscriptionFilter(toolsListChanged = Some(true)))
 
   it should "deliver an event which the client publishes as soon as it sees the acknowledgement" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[Identity]()
     val received = ConcurrentLinkedQueue[Json]()
     val client = AtomicReference(Option.empty[Thread])
-    val output = new SubscriptionOutput:
+    val output = new SubscriptionOutput[Identity]:
       def send(message: Json): Unit =
         val _ = received.add(message)
         if client.get.isEmpty then
@@ -127,8 +128,20 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
     received.asScala.toList.map(_.hcursor.get[String]("method").toOption) shouldBe
       List(Some("notifications/subscriptions/acknowledged"), Some("notifications/tools/list_changed"))
 
+  it should "end after the acknowledgement when the publisher closes while the acknowledgement is on its way" in:
+    val publisher = NotificationPublisher[Identity]()
+    val output = new RecordingOutput:
+      override def send(message: Json): Unit =
+        super.send(message)
+        if messages.size == 1 then publisher.close()
+    val _ = publisher.open(RequestId(1), SubscriptionFilter(toolsListChanged = Some(true)), output)
+    output.methods shouldBe List(Some("notifications/subscriptions/acknowledged"), None)
+    output.messages.last.hcursor.get[Int]("id") shouldBe Right(1)
+    output.closed shouldBe true
+    publisher.openSubscriptions shouldBe 0
+
   it should "send only the notification types and resource URIs the filter names" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[Identity]()
     val output = RecordingOutput()
     val _ = publisher.open(RequestId("s"), SubscriptionFilter(resourceSubscriptions = Some(List("test://a"))), output)
     publisher.toolsListChanged()
@@ -140,7 +153,7 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
     output.messages.last.hcursor.downField("params").get[String]("uri") shouldBe Right("test://a")
 
   it should "keep several subscriptions apart" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[Identity]()
     val tools = RecordingOutput()
     val prompts = RecordingOutput()
     val _ = publisher.open(RequestId(1), SubscriptionFilter(toolsListChanged = Some(true)), tools)
@@ -153,7 +166,7 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
     prompts.messages.toList.map(subscriptionId).distinct shouldBe List(Some(2.asJson))
 
   it should "get nothing more after the client cancels it" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[Identity]()
     val output = RecordingOutput()
     val subscription = publisher.open(RequestId(1), SubscriptionFilter(toolsListChanged = Some(true)), output)
     subscription.cancel()
@@ -164,7 +177,7 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
     publisher.openSubscriptions shouldBe 0
 
   it should "end with a successful listen result when the publisher closes" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[Identity]()
     val output = RecordingOutput()
     val _ = publisher.open(RequestId(5), SubscriptionFilter(toolsListChanged = Some(true)), output)
     publisher.close()
@@ -178,7 +191,7 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
     publisher.openSubscriptions shouldBe 0
 
   it should "end at once when it opens after the publisher closed" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[Identity]()
     publisher.close()
     val output = RecordingOutput()
     val _ = publisher.open(RequestId(1), SubscriptionFilter(), output)
@@ -186,9 +199,9 @@ class NotificationPublisherSpec extends AnyFlatSpec with Matchers:
     output.closed shouldBe true
 
   "stdio subscriptions" should "end on the client's notifications/cancelled, and send the result and notifications/cancelled at shutdown" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[Identity]()
     val written = ListBuffer.empty[Json]
-    val stdio = StdioSubscriptions(McpHandler(McpServer[Identity]()), written += _)
+    val stdio = StdioSubscriptions[Identity](McpHandler(McpServer[Identity]()), written += _)
     val filter = SubscriptionFilter(toolsListChanged = Some(true))
     stdio.listen(ListenRequest(RequestId(1), filter, publisher))
     stdio.listen(ListenRequest(RequestId(2), filter, publisher))

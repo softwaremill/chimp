@@ -58,15 +58,14 @@ final class PekkoServerHttpTransport(
           NotUsed
         .map(json => ServerSentEvent(data = Some(json.noSpaces)))
 
-  private[server] def subscriptionStream(listen: ListenRequest): EventStream =
+  private[server] def subscriptionStream(listen: ListenRequest[Future]): EventStream =
     Source
       .queue[Json](outboundBufferSize, OverflowStrategy.backpressure, maxConcurrentSends)
       .mapMaterializedValue: queue =>
-        listen.open(new SubscriptionOutput:
-          def send(message: Json): Unit =
-            val _ = PekkoOutbound.offer(queue, message)
-          def close(): Unit = queue.complete())
+        listen.open(new SubscriptionOutput[Future]:
+          def send(message: Json): Future[Unit] = PekkoOutbound.offer(queue, message)
+          def close(): Future[Unit] = Future.successful(queue.complete()))
       .watchTermination(): (subscription, done) =>
-        done.onComplete(_ => subscription.cancel())
+        done.onComplete(_ => subscription.foreach(_.cancel()))
         NotUsed
       .map(json => ServerSentEvent(data = Some(json.noSpaces)))

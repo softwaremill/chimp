@@ -33,10 +33,10 @@ final class OxServerHttpTransport(path: List[String]) extends ServerStreamingHtt
           finally outbound.done()
         outbound.foreach(json => emit(ServerSentEvent(data = Some(json.noSpaces))))
 
-  private[server] def subscriptionStream(listen: ListenRequest): Flow[ServerSentEvent] =
+  private[server] def subscriptionStream(listen: ListenRequest[Identity]): Flow[ServerSentEvent] =
     Flow.usingEmit: emit =>
       val outbound = Channel.unlimited[Json]
-      val subscription = listen.open(new SubscriptionOutput:
+      val subscription = listen.open(new SubscriptionOutput[Identity]:
         def send(message: Json): Unit =
           val _ = outbound.sendOrClosed(message)
         def close(): Unit =

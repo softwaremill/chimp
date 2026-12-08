@@ -34,7 +34,7 @@ private[transport] def respondWithEventStream[F[_], Caps](
     headers: Seq[Header],
     backend: ServerStreamingHttpTransport[F, Caps],
     rejection: => Option[McpResponse],
-    listen: => Option[ListenRequest]
+    listen: => Option[ListenRequest[F]]
 )(handle: OutboundSink[F] => F[Option[Json]])(using m: MonadError[F]): F[Either[JsonRejection, (StatusCode, backend.EventStream)]] =
   if !originAllowed(originCheck, headers) then m.unit(Right((StatusCode.Forbidden, backend.emptyStream)))
   else

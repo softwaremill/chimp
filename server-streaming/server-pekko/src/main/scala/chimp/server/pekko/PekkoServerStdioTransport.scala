@@ -50,7 +50,7 @@ final class PekkoServerStdioTransport(
     val makeContext: RequestInfo => StreamingServerContext[Future] =
       info => SinkStreamingServerContext(sink, info)
 
-    val subscriptions = StdioSubscriptions(handler, json => { val _ = PekkoOutbound.offer(outbound, json) })
+    val subscriptions = StdioSubscriptions[Future](handler, json => PekkoOutbound.offer(outbound, json))
 
     val reading = StreamConverters
       .fromInputStream(() => in)
@@ -62,24 +62,29 @@ final class PekkoServerStdioTransport(
       .runWith(Sink.ignore)
 
     reading.transformWith: result =>
-      subscriptions.endAll()
-      outbound.complete()
-      writing.transform(_ => result.map(_ => ()))
+      subscriptions
+        .endAll()
+        .transformWith: _ =>
+          outbound.complete()
+          writing.transform(_ => result.map(_ => ()))
 
   private def handleLine(
       handler: McpHandler[Future, StreamingServerContext[Future]],
-      subscriptions: StdioSubscriptions,
+      subscriptions: StdioSubscriptions[Future],
       makeContext: RequestInfo => StreamingServerContext[Future],
       outbound: SourceQueueWithComplete[Json],
       line: String
   ): Future[Unit] =
     parser.parse(line) match
       case Right(json) =>
-        if subscriptions.accept(json) then Future.unit
-        else
-          handler
-            .handleJsonRpc(json, Nil, makeContext)
-            .flatMap(response => response.body.fold(Future.unit)(body => PekkoOutbound.offer(outbound, body)))
+        subscriptions
+          .accept(json)
+          .flatMap: accepted =>
+            if accepted then Future.unit
+            else
+              handler
+                .handleJsonRpc(json, Nil, makeContext)
+                .flatMap(response => response.body.fold(Future.unit)(body => PekkoOutbound.offer(outbound, body)))
       case Left(error) =>
         log.warn(s"Failed to parse JSON-RPC line: ${error.getMessage}; raw: $line")
         Future.unit

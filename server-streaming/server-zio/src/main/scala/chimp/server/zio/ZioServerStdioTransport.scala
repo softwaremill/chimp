@@ -35,15 +35,14 @@ final class ZioServerStdioTransport(
     val reader = StdioLineReader(in, maxLineLength)
     val writer = BufferedWriter(OutputStreamWriter(out, StandardCharsets.UTF_8))
 
-    def write(json: Json): Unit =
-      writer.synchronized:
-        writer.write(json.noSpaces)
-        writer.newLine()
-        writer.flush()
+    def writeLine(json: Json): Task[Unit] =
+      ZIO.attemptBlocking:
+        writer.synchronized:
+          writer.write(json.noSpaces)
+          writer.newLine()
+          writer.flush()
 
-    def writeLine(json: Json): Task[Unit] = ZIO.attemptBlocking(write(json))
-
-    val subscriptions = StdioSubscriptions(handler, write)
+    val subscriptions = StdioSubscriptions[Task](handler, writeLine)
 
     val sink = new OutboundSink[Task]:
       def send(message: JSONRPCMessage): Task[Unit] = writeLine(message.asJson.deepDropNullValues)
@@ -62,8 +61,8 @@ final class ZioServerStdioTransport(
               else
                 parser.parse(line) match
                   case Right(json) =>
-                    ZIO
-                      .attemptBlocking(subscriptions.accept(json))
+                    subscriptions
+                      .accept(json)
                       .flatMap: accepted =>
                         if accepted then ZIO.unit
                         else handler.handleJsonRpc(json, Nil, makeContext).flatMap(response => ZIO.foreachDiscard(response.body)(writeLine))
@@ -71,4 +70,4 @@ final class ZioServerStdioTransport(
                     ZIO.succeed(log.warn(s"Failed to parse JSON-RPC line: ${error.getMessage}; raw: $line"))
             handled *> loop
 
-    loop.ensuring(ZIO.attemptBlocking(subscriptions.endAll()).ignore)
+    loop.ensuring(subscriptions.endAll().ignore)

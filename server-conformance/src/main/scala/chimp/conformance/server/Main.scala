@@ -6,6 +6,7 @@ import chimp.server.ox.OxServerHttpTransport
 import io.circe.parser.parse
 import io.circe.{Codec, Json}
 import _root_.ox.{sleep, supervised}
+import sttp.monad.IdentityMonad
 import sttp.shared.Identity
 import sttp.tapir.Schema
 import sttp.tapir.server.netty.sync.NettySyncServer
@@ -145,7 +146,7 @@ object Main:
       LoggingLevel.values.foreach(level => ctx.log(level, Json.fromString(s"$level message")))
       ToolResult.text("logging complete")
 
-  private val publisher = NotificationPublisher()
+  private val publisher = NotificationPublisher[Identity]()(using IdentityMonad)
 
   private val triggerToolChange = tool("test_trigger_tool_change")
     .description("Publishes a tools list change to the open subscriptions")

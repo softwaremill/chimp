@@ -32,7 +32,7 @@ trait ServerStdioTransportTests[F[_]] extends AnyFlatSpec with Matchers:
   private case class EchoInput(message: String) derives Codec, Schema
   private case class NoInput() derives Codec, Schema
 
-  private def server(publisher: NotificationPublisher): StreamingMcpServer[F] =
+  private def server(publisher: NotificationPublisher[F]): StreamingMcpServer[F] =
     StreamingMcpServer[F]()
       .withLoggingLevel(_ => monad.unit(()))
       .withPublisher(publisher)
@@ -53,7 +53,7 @@ trait ServerStdioTransportTests[F[_]] extends AnyFlatSpec with Matchers:
       toServer: PipedOutputStream,
       fromServer: PipedInputStream,
       val served: Future[Unit],
-      val publisher: NotificationPublisher
+      val publisher: NotificationPublisher[F]
   ):
     private val writer = BufferedWriter(OutputStreamWriter(toServer, StandardCharsets.UTF_8))
     private val reader = BufferedReader(InputStreamReader(fromServer, StandardCharsets.UTF_8))
@@ -90,7 +90,7 @@ trait ServerStdioTransportTests[F[_]] extends AnyFlatSpec with Matchers:
     val fromServer = PipedInputStream()
     val serverOut = PipedOutputStream(fromServer)
 
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[F]()
     val session = StdioSession(toServer, fromServer, runStdioServer(server(publisher), serverIn, serverOut, maxLineLength), publisher)
 
     try body(session)
@@ -158,6 +158,8 @@ trait ServerStdioTransportTests[F[_]] extends AnyFlatSpec with Matchers:
 
   private def method(message: Json): Option[String] = message.hcursor.get[String]("method").toOption
 
+  private def run(effect: F[Unit]): Unit = Await.result(toFuture(effect), 10.seconds)
+
   private def echo(session: StdioSession, id: Int): Json =
     session.send(s"""{"jsonrpc":"2.0","id":$id,"method":"tools/call","params":{"name":"echo","arguments":{"message":"m"}}}""")
     session.readResponse()
@@ -171,14 +173,14 @@ trait ServerStdioTransportTests[F[_]] extends AnyFlatSpec with Matchers:
     List(first, second).map(subscriptionId) shouldBe List(Some(21), Some(22))
     second.hcursor.downField("params").downField("notifications").focus shouldBe parser.parse("""{"toolsListChanged":true}""").toOption
 
-    session.publisher.toolsListChanged()
+    run(session.publisher.toolsListChanged())
     val changes = List(session.readResponse(), session.readResponse())
     changes.map(method) shouldBe List.fill(2)(Some("notifications/tools/list_changed"))
     changes.flatMap(subscriptionId).sorted shouldBe List(21, 22)
 
     session.send("""{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":21}}""")
     echo(session, 23).hcursor.get[Int]("id") shouldBe Right(23)
-    session.publisher.toolsListChanged()
+    run(session.publisher.toolsListChanged())
     subscriptionId(session.readResponse()) shouldBe Some(22)
     echo(session, 24).hcursor.get[Int]("id") shouldBe Right(24)
   }

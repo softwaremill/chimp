@@ -10,7 +10,7 @@ import sttp.model.sse.ServerSentEvent
 import sttp.tapir.*
 import sttp.tapir.ztapir.ZioServerSentEvents
 import zio.stream.{Stream, ZStream}
-import zio.{Queue, Task, Unsafe, ZIO}
+import zio.{Queue, Task, ZIO}
 
 import java.nio.charset.StandardCharsets
 
@@ -42,19 +42,15 @@ final class ZioServerHttpTransport(path: List[String]) extends ServerStreamingHt
       }
     }
 
-  private[server] def subscriptionStream(listen: ListenRequest): EventStream =
+  /** The queue is not shut down when the stream ends: a publisher may still be offering to it, and would be interrupted. */
+  private[server] def subscriptionStream(listen: ListenRequest[Task]): EventStream =
     ZStream.unwrapScoped {
       for
-        queue <- ZIO.acquireRelease(Queue.unbounded[Outbound])(_.shutdown)
-        runtime <- ZIO.runtime[Any]
-        output = new SubscriptionOutput:
-          def send(message: Json): Unit = offer(Outbound.Message(message))
-          def close(): Unit = offer(Outbound.Close)
-          private def offer(outbound: Outbound): Unit =
-            Unsafe.unsafe { implicit unsafe =>
-              val _ = runtime.unsafe.run(queue.offer(outbound))
-            }
-        _ <- ZIO.acquireRelease(ZIO.succeed(listen.open(output)))(subscription => ZIO.succeed(subscription.cancel()))
+        queue <- Queue.unbounded[Outbound]
+        output = new SubscriptionOutput[Task]:
+          def send(message: Json): Task[Unit] = queue.offer(Outbound.Message(message)).unit
+          def close(): Task[Unit] = queue.offer(Outbound.Close).unit
+        _ <- ZIO.acquireRelease(listen.open(output))(subscription => ZIO.succeed(subscription.cancel()))
       yield ZStream.fromQueue(queue).collectWhile { case Outbound.Message(json) => ServerSentEvent(data = Some(json.noSpaces)) }
     }
 

@@ -50,7 +50,7 @@ final class OxServerStdioTransport(
       val makeContext: RequestInfo => StreamingServerContext[Identity] =
         info => SinkStreamingServerContext(sink, info)
 
-      val subscriptions = StdioSubscriptions(handler, json => { val _ = outbound.sendOrClosed(json) })
+      val subscriptions = StdioSubscriptions[Identity](handler, json => { val _ = outbound.sendOrClosed(json) })
 
       try
         reader.lines

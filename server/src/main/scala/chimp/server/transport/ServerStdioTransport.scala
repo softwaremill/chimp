@@ -52,7 +52,7 @@ final class ServerStdioTransport(
     val makeContext: RequestInfo => StreamingServerContext[Identity] =
       info => SinkStreamingServerContext(sink, info)
 
-    val subscriptions = StdioSubscriptions(handler, writeLine)
+    val subscriptions = StdioSubscriptions[Identity](handler, writeLine)
 
     try
       reader.lines

@@ -349,7 +349,7 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
   /** The `subscriptions/listen` request which this server serves on a stream, with the subset of its filter that the server honours; `None`
     * for any other request, and for a request which [[validateRequest]] rejects.
     */
-  def listenRequest(request: Json, headers: Seq[Header]): Option[ListenRequest] =
+  def listenRequest(request: Json, headers: Seq[Header]): Option[ListenRequest[F]] =
     for
       publisher <- listenPublisher
       case JSONRPCMessage.Request(_, "subscriptions/listen", params, id) <- request.as[JSONRPCMessage].toOption

@@ -31,7 +31,7 @@ sealed trait McpServerDef[F[_], C <: ServerContext[F]]:
   def completion: Option[CompletionHandler[F]]
   def loggingLevel: Option[SetLoggingLevelHandler[F]]
   def subscriptions: Option[ResourceSubscriptions[F]]
-  def publisher: Option[NotificationPublisher]
+  def publisher: Option[NotificationPublisher[F]]
 
 case class McpServer[F[_]](
     name: String = "Chimp MCP server",
@@ -46,7 +46,7 @@ case class McpServer[F[_]](
     completion: Option[CompletionHandler[F]] = None,
     loggingLevel: Option[SetLoggingLevelHandler[F]] = None,
     subscriptions: Option[ResourceSubscriptions[F]] = None,
-    publisher: Option[NotificationPublisher] = None
+    publisher: Option[NotificationPublisher[F]] = None
 ) extends McpServerDef[F, ServerContext[F]]:
   def name(value: String): McpServer[F] =
     copy(name = value)
@@ -99,7 +99,7 @@ case class McpServer[F[_]](
   /** Sends the list changes and resource updates that `publisher` publishes to the clients on a `subscriptions/listen` stream. Needs a
     * streaming transport; a server on the sync HTTP transport answers `subscriptions/listen` with `-32601`.
     */
-  def withPublisher(publisher: NotificationPublisher): McpServer[F] =
+  def withPublisher(publisher: NotificationPublisher[F]): McpServer[F] =
     copy(publisher = Some(publisher))
 
   def endpoint(path: List[String]): ServerEndpoint[Any, F] = ServerHttpTransport(path).serve(this)
@@ -148,7 +148,7 @@ case class StreamingMcpServer[F[_]](
     completion: Option[CompletionHandler[F]] = None,
     loggingLevel: Option[SetLoggingLevelHandler[F]] = None,
     subscriptions: Option[ResourceSubscriptions[F]] = None,
-    publisher: Option[NotificationPublisher] = None
+    publisher: Option[NotificationPublisher[F]] = None
 ) extends McpServerDef[F, StreamingServerContext[F]]:
   def name(value: String): StreamingMcpServer[F] =
     copy(name = value)
@@ -207,7 +207,7 @@ case class StreamingMcpServer[F[_]](
   /** Sends the list changes and resource updates that `publisher` publishes to the clients on a `subscriptions/listen` stream. Needs a
     * streaming transport; a server on the sync HTTP transport answers `subscriptions/listen` with `-32601`.
     */
-  def withPublisher(publisher: NotificationPublisher): StreamingMcpServer[F] =
+  def withPublisher(publisher: NotificationPublisher[F]): StreamingMcpServer[F] =
     copy(publisher = Some(publisher))
 
 /** An [[McpServer]] with security logic, which runs before the server handles an MCP message. The result of the security logic, the
@@ -239,7 +239,7 @@ case class SecuredMcpServer[F[_], S, E, P](
   def completion: Option[CompletionHandler[F]] = server.completion
   def loggingLevel: Option[SetLoggingLevelHandler[F]] = server.loggingLevel
   def subscriptions: Option[ResourceSubscriptions[F]] = server.subscriptions
-  def publisher: Option[NotificationPublisher] = server.publisher
+  def publisher: Option[NotificationPublisher[F]] = server.publisher
 
   def tools: List[ServerTool[?, ?, F, SecuredServerContext[F, P]]] =
     mergeBy(server.tools, securedTools)(_.name)
@@ -308,7 +308,7 @@ case class SecuredMcpServer[F[_], S, E, P](
   /** Sends the list changes and resource updates that `publisher` publishes to the clients on a `subscriptions/listen` stream. Needs a
     * streaming transport; a server on the sync HTTP transport answers `subscriptions/listen` with `-32601`.
     */
-  def withPublisher(publisher: NotificationPublisher): SecuredMcpServer[F, S, E, P] =
+  def withPublisher(publisher: NotificationPublisher[F]): SecuredMcpServer[F, S, E, P] =
     copy(server = server.withPublisher(publisher))
 
   def endpoint(path: List[String]): ServerEndpoint[Any, F] = SecuredServerHttpTransport[F, S, E, P](path).serve(this)
@@ -333,7 +333,7 @@ case class SecuredStreamingMcpServer[F[_], S, E, P](
   def completion: Option[CompletionHandler[F]] = server.completion
   def loggingLevel: Option[SetLoggingLevelHandler[F]] = server.loggingLevel
   def subscriptions: Option[ResourceSubscriptions[F]] = server.subscriptions
-  def publisher: Option[NotificationPublisher] = server.publisher
+  def publisher: Option[NotificationPublisher[F]] = server.publisher
 
   def securityInput: EndpointInput[S] = server.securityInput
   def errorOutput: EndpointOutput[E] = server.errorOutput
@@ -403,5 +403,5 @@ case class SecuredStreamingMcpServer[F[_], S, E, P](
   /** Sends the list changes and resource updates that `publisher` publishes to the clients on a `subscriptions/listen` stream. Needs a
     * streaming transport; a server on the sync HTTP transport answers `subscriptions/listen` with `-32601`.
     */
-  def withPublisher(publisher: NotificationPublisher): SecuredStreamingMcpServer[F, S, E, P] =
+  def withPublisher(publisher: NotificationPublisher[F]): SecuredStreamingMcpServer[F, S, E, P] =
     copy(server = server.withPublisher(publisher))

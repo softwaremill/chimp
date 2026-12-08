@@ -11,7 +11,8 @@ import sttp.tapir.Schema
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
-import scala.concurrent.Future
+import scala.concurrent.duration.DurationInt
+import scala.concurrent.{Await, Future}
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
@@ -24,7 +25,7 @@ trait McpServerSubscriptionHttpTests[F[_]] extends AsyncFlatSpec with Matchers:
 
   private case class NoInput() derives Codec, Schema
 
-  private def listeningServer(publisher: NotificationPublisher): StreamingMcpServer[F] =
+  private def listeningServer(publisher: NotificationPublisher[F]): StreamingMcpServer[F] =
     StreamingMcpServer[F]()
       .addTool(tool("noop").input[NoInput].serverLogic[F]((_, _) => monad.unit(ToolResult.text("ok"))))
       .addResource(resource("test://a").name("a").serverLogic[F](_ => monad.unit(Right(Nil))))
@@ -78,11 +79,13 @@ trait McpServerSubscriptionHttpTests[F[_]] extends AsyncFlatSpec with Matchers:
   private def subscriptionId(message: Option[Json]): Option[Json] =
     message.flatMap(_.hcursor.downField("params").downField("_meta").downField(ProtocolMeta.SubscriptionId).focus)
 
+  private def run(effect: F[Unit]): Unit = Await.result(toFuture(effect), 10.seconds)
+
   private def eventually(condition: => Boolean): Boolean =
     Iterator.continually { Thread.sleep(20); condition }.take(250).exists(identity)
 
   "a streaming HTTP server" should "acknowledge a subscription first and send it only the requested notifications" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[F]()
     withStreamingHttpEndpoint(listeningServer(publisher)): uri =>
       val filter = Json.obj(
         "toolsListChanged" -> true.asJson,
@@ -96,11 +99,11 @@ trait McpServerSubscriptionHttpTests[F[_]] extends AsyncFlatSpec with Matchers:
         method(ack) shouldBe Some("notifications/subscriptions/acknowledged")
         ack.flatMap(_.hcursor.downField("params").downField("notifications").focus) shouldBe
           Some(Json.obj("resourceSubscriptions" -> List("test://a").asJson, "toolsListChanged" -> true.asJson))
-        publisher.promptsListChanged()
-        publisher.resourcesListChanged()
-        publisher.resourceUpdated("test://b")
-        publisher.resourceUpdated("test://a")
-        publisher.toolsListChanged()
+        run(publisher.promptsListChanged())
+        run(publisher.resourcesListChanged())
+        run(publisher.resourceUpdated("test://b"))
+        run(publisher.resourceUpdated("test://a"))
+        run(publisher.toolsListChanged())
         val updated = stream.next()
         val toolsChanged = stream.next()
         method(updated) shouldBe Some("notifications/resources/updated")
@@ -110,22 +113,22 @@ trait McpServerSubscriptionHttpTests[F[_]] extends AsyncFlatSpec with Matchers:
       finally stream.close()
 
   it should "stop publishing to a subscription when the client closes its stream" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[F]()
     withStreamingHttpEndpoint(listeningServer(publisher)): uri =>
       val stream = listen(uri, 1.asJson, Json.obj("toolsListChanged" -> true.asJson))
       method(stream.next()) shouldBe Some("notifications/subscriptions/acknowledged")
       publisher.openSubscriptions shouldBe 1
       stream.close()
-      eventually { publisher.toolsListChanged(); publisher.openSubscriptions == 0 } shouldBe true
+      eventually { run(publisher.toolsListChanged()); publisher.openSubscriptions == 0 } shouldBe true
 
   it should "end every subscription with a successful listen result when the publisher closes" in:
-    val publisher = NotificationPublisher()
+    val publisher = NotificationPublisher[F]()
     withStreamingHttpEndpoint(listeningServer(publisher)): uri =>
       val first = listen(uri, 1.asJson, Json.obj("toolsListChanged" -> true.asJson))
       val second = listen(uri, "second".asJson, Json.obj("resourcesListChanged" -> true.asJson))
       try
         List(first.next(), second.next()).map(subscriptionId) shouldBe List(Some(1.asJson), Some("second".asJson))
-        publisher.close()
+        run(publisher.close())
         val results = List(first.next(), second.next())
         results.map(_.flatMap(_.hcursor.downField("id").focus)) shouldBe List(Some(1.asJson), Some("second".asJson))
         results.map(_.flatMap(_.hcursor.downField("result").downField("_meta").downField(ProtocolMeta.SubscriptionId).focus)) shouldBe

@@ -92,18 +92,19 @@ A server tells its clients that its tools, prompts or resources changed, or that
 - `resourceUpdated(uri)` — send `notifications/resources/updated` for one resource URI.
 - `close()` — end all open subscriptions, for example when the server shuts down.
 
-The methods are thread-safe and return `Unit`, not an effect. In an effect system, wrap the call, for example `ZIO.succeed(publisher.toolsListChanged())`.
+The publisher has the effect type of its server: `NotificationPublisher[F]` needs a `MonadError[F]`, and each method returns an `F[Unit]`. Running the effect puts the notification on every open subscription that asked for it. The effects can run concurrently. With ZIO, for example, create a `NotificationPublisher[Task]()(using RIOMonadError[Any]())`.
 
 ```scala mdoc:compile-only
 import chimp.server.*
 import chimp.server.ox.OxServerHttpTransport
 import io.circe.Codec
+import sttp.monad.IdentityMonad
 import sttp.shared.Identity
 import sttp.tapir.*
 
 case class NoteInput(text: String) derives Codec, Schema
 
-val publisher = NotificationPublisher()
+val publisher = NotificationPublisher[Identity]()(using IdentityMonad)
 
 val addNote = tool("add_note")
   .input[NoteInput]
