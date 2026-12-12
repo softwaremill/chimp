@@ -2,10 +2,12 @@ package chimp.server.pekko
 
 import chimp.client.transport.pekko.PekkoClientHttpTransport
 import chimp.client.{BidirectionalMcpClient, McpClient}
-import chimp.protocol.{Implementation, ProtocolVersion}
+import chimp.protocol.{Implementation, LoggingLevel, ProtocolVersion}
 import chimp.server.transport.SecuredServerStreamingHttpTransport
 import chimp.server.{
   McpServer,
+  McpServerHeaderHttpTests,
+  McpServerInputRequiredHttpTests,
   McpServerStreamingTests,
   McpServerSubscriptionHttpTests,
   McpServerTests,
@@ -33,6 +35,8 @@ class PekkoMcpServerHttpSpec
     extends McpServerTests[Future]
     with McpServerStreamingTests[Future]
     with McpServerSubscriptionHttpTests[Future]
+    with McpServerInputRequiredHttpTests[Future]
+    with McpServerHeaderHttpTests[Future]
     with SecuredMcpServerTests[Future]
     with SecuredMcpServerStreamingTests[Future]
     with PekkoToFuture:
@@ -46,13 +50,25 @@ class PekkoMcpServerHttpSpec
       server: StreamingMcpServer[Future]
   )(test: BidirectionalMcpClient[Future] => Future[Assertion]): Future[Assertion] =
     withHttpServer(PekkoServerHttpTransport(List("mcp")).serve(server), Nil): transport =>
-      McpClient.bidirectional(transport, clientInfo).flatMap(test)
+      McpClient.bidirectional(transport, clientInfo, protocolVersion = clientProtocolVersion).flatMap(test)
+
+  override protected def withLoggingStreamingServer(server: StreamingMcpServer[Future], logLevel: LoggingLevel)(
+      test: BidirectionalMcpClient[Future] => Future[Assertion]
+  ): Future[Assertion] =
+    withHttpServer(PekkoServerHttpTransport(List("mcp")).serve(server), Nil): transport =>
+      McpClient.bidirectional(transport, clientInfo, logLevel = Some(logLevel)).flatMap(test)
 
   override protected def withStreamingHttpEndpoint(server: StreamingMcpServer[Future])(test: URI => Assertion): Future[Assertion] =
+    withEndpointUri(PekkoServerHttpTransport(List("mcp")).serve(server))(test)
+
+  override protected def withHttpEndpoint(server: McpServer[Future])(test: URI => Assertion): Future[Assertion] =
+    withEndpointUri(server.endpoint(List("mcp")))(test)
+
+  private def withEndpointUri(endpoint: ServerEndpoint[PekkoStreams & WebSockets, Future])(test: URI => Assertion): Future[Assertion] =
     given ExecutionContext = actorSystem.dispatcher
     Http()
       .newServerAt("localhost", 0)
-      .bind(PekkoHttpServerInterpreter().toRoute(PekkoServerHttpTransport(List("mcp")).serve(server)))
+      .bind(PekkoHttpServerInterpreter().toRoute(endpoint))
       .flatMap: binding =>
         Future(blocking(test(URI.create(s"http://localhost:${binding.localAddress.getPort}/mcp"))))
           .transformWith(result => binding.terminate(5.seconds).transform(_ => result))
@@ -70,7 +86,11 @@ class PekkoMcpServerHttpSpec
   )(test: BidirectionalMcpClient[Future] => Future[Assertion]): Future[Assertion] =
     val endpoint = SecuredServerStreamingHttpTransport(List("mcp"), PekkoServerHttpTransport(List("mcp"))).serve(server)
     withHttpServer(endpoint, List(Header.authorization("Bearer", token))): transport =>
-      McpClient.bidirectional(transport, clientInfo).flatMap(test)
+      McpClient.bidirectional(transport, clientInfo, protocolVersion = clientProtocolVersion).flatMap(test)
+
+  "A client with the default version policy" should "detect a chimp server as a 2026-07-28 server" in:
+    withHttpServer(PekkoServerHttpTransport(List("mcp")).serve(McpServer[Future]().streaming), Nil): transport =>
+      McpClient(transport, clientInfo).map(_.protocolVersion shouldBe ProtocolVersion.Latest)
 
   private def withHttpServer(
       endpoint: ServerEndpoint[PekkoStreams & WebSockets, Future],
