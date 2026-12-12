@@ -2,7 +2,15 @@ package chimp.server.pekko
 
 import chimp.protocol.JSONRPCMessage
 import chimp.server.transport.ServerStreamingStdioTransport
-import chimp.server.{McpHandler, OutboundSink, RequestInfo, SinkStreamingServerContext, StreamingMcpServer, StreamingServerContext}
+import chimp.server.{
+  McpHandler,
+  OutboundSink,
+  RequestInfo,
+  SinkStreamingServerContext,
+  StdioSubscriptions,
+  StreamingMcpServer,
+  StreamingServerContext
+}
 import chimp.transport.{McpLineTooLongException, StdioFraming}
 import io.circe.syntax.*
 import io.circe.{parser, Json}
@@ -28,7 +36,7 @@ final class PekkoServerStdioTransport(
   private given MonadError[Future] = FutureMonad()
 
   def serve(server: StreamingMcpServer[Future]): Future[Unit] =
-    val handler = new McpHandler[Future, StreamingServerContext[Future]](server)
+    val handler = new McpHandler[Future, StreamingServerContext[Future]](server, canListen = true)
 
     val (outbound, writing) = Source
       .queue[Json](PekkoOutbound.defaultBufferSize, OverflowStrategy.backpressure, PekkoOutbound.defaultMaxConcurrentSends)
@@ -42,30 +50,41 @@ final class PekkoServerStdioTransport(
     val makeContext: RequestInfo => StreamingServerContext[Future] =
       info => SinkStreamingServerContext(sink, info)
 
+    val subscriptions = StdioSubscriptions[Future](handler, json => PekkoOutbound.offer(outbound, json))
+
     val reading = StreamConverters
       .fromInputStream(() => in)
       .via(Framing.delimiter(ByteString("\n"), maximumFrameLength = maxLineLength, allowTruncation = true))
       .mapError { case _: Framing.FramingException => McpLineTooLongException(maxLineLength) }
       .map(_.utf8String.trim)
       .filter(_.nonEmpty)
-      .mapAsync(1)(line => handleLine(handler, makeContext, outbound, line))
+      .mapAsync(1)(line => handleLine(handler, subscriptions, makeContext, outbound, line))
       .runWith(Sink.ignore)
 
     reading.transformWith: result =>
-      outbound.complete()
-      writing.transform(_ => result.map(_ => ()))
+      subscriptions
+        .endAll()
+        .transformWith: _ =>
+          outbound.complete()
+          writing.transform(_ => result.map(_ => ()))
 
   private def handleLine(
       handler: McpHandler[Future, StreamingServerContext[Future]],
+      subscriptions: StdioSubscriptions[Future],
       makeContext: RequestInfo => StreamingServerContext[Future],
       outbound: SourceQueueWithComplete[Json],
       line: String
   ): Future[Unit] =
     parser.parse(line) match
       case Right(json) =>
-        handler
-          .handleJsonRpc(json, Nil, makeContext)
-          .flatMap(response => response.body.fold(Future.unit)(body => PekkoOutbound.offer(outbound, body)))
+        subscriptions
+          .accept(json)
+          .flatMap: accepted =>
+            if accepted then Future.unit
+            else
+              handler
+                .handleJsonRpc(json, Nil, makeContext)
+                .flatMap(response => response.body.fold(Future.unit)(body => PekkoOutbound.offer(outbound, body)))
       case Left(error) =>
         log.warn(s"Failed to parse JSON-RPC line: ${error.getMessage}; raw: $line")
         Future.unit

@@ -1,7 +1,7 @@
 package chimp.server.zio
 
 import chimp.protocol.JSONRPCMessage
-import chimp.server.OutboundSink
+import chimp.server.{ListenRequest, OutboundSink, SubscriptionOutput}
 import chimp.server.transport.ServerStreamingHttpTransport
 import io.circe.Json
 import io.circe.syntax.*
@@ -40,6 +40,18 @@ final class ZioServerHttpTransport(path: List[String]) extends ServerStreamingHt
             .forkScoped
         yield ZStream.fromQueue(queue).collectWhile { case Outbound.Message(json) => ServerSentEvent(data = Some(json.noSpaces)) }
       }
+    }
+
+  /** The queue is not shut down when the stream ends: a publisher may still be offering to it, and would be interrupted. */
+  private[server] def subscriptionStream(listen: ListenRequest[Task]): EventStream =
+    ZStream.unwrapScoped {
+      for
+        queue <- Queue.unbounded[Outbound]
+        output = new SubscriptionOutput[Task]:
+          def send(message: Json): Task[Unit] = queue.offer(Outbound.Message(message)).unit
+          def close(): Task[Unit] = queue.offer(Outbound.Close).unit
+        _ <- ZIO.acquireRelease(listen.open(output))(subscription => ZIO.succeed(subscription.cancel()))
+      yield ZStream.fromQueue(queue).collectWhile { case Outbound.Message(json) => ServerSentEvent(data = Some(json.noSpaces)) }
     }
 
   private enum Outbound:
