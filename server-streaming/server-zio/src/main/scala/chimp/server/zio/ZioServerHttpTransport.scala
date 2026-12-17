@@ -41,8 +41,12 @@ final class ZioServerHttpTransport(path: List[String]) extends ServerStreamingHt
   private def awaitingStream(handle: OutboundSink[Task] => Task[McpResponse]): Task[Either[(StatusCode, Json), EventStream]] =
     for
       queue <- Queue.unbounded[Outbound]
-      worker <- runHandler(handle, queue).forkDaemon
-      first <- queue.take.timeout(Duration.fromScala(ServerStreamingHttpTransport.FirstMessageWait)).onInterrupt(worker.interrupt)
+      // no interruption between the fork and the wait, or the worker would leak
+      (worker, first) <- ZIO.uninterruptibleMask: restore =>
+        restore(runHandler(handle, queue)).forkDaemon.flatMap: worker =>
+          restore(queue.take.timeout(Duration.fromScala(ServerStreamingHttpTransport.FirstMessageWait)))
+            .onInterrupt(worker.interrupt)
+            .map(worker -> _)
     yield
       val stream = events(ZStream.fromIterable(first) ++ ZStream.fromQueue(queue)).ensuring(worker.interrupt)
       first match

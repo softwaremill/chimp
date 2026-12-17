@@ -59,6 +59,8 @@ trait McpServerDisconnectHttpTests[F[_]] extends AsyncFlatSpec with Matchers:
            |\r
            |""".stripMargin
       val socket = Socket(uri.getHost, uri.getPort)
+      // close with a reset, so that the server notices the disconnect at once
+      socket.setSoLinger(true, 0)
       try
         socket.getOutputStream.write(head.getBytes(StandardCharsets.UTF_8) ++ body)
         socket.getOutputStream.flush()
