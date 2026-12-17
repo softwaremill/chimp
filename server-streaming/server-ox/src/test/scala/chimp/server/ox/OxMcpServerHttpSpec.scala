@@ -8,6 +8,7 @@ import chimp.server.transport.SecuredServerStreamingHttpTransport
 import chimp.server.{
   tool,
   McpServer,
+  McpServerDisconnectHttpTests,
   McpServerInputRequiredHttpTests,
   McpServerStreamingTests,
   McpServerSubscriptionHttpTests,
@@ -41,6 +42,7 @@ class OxMcpServerHttpSpec
     with McpServerStreamingTests[Identity]
     with McpServerSubscriptionHttpTests[Identity]
     with McpServerInputRequiredHttpTests[Identity]
+    with McpServerDisconnectHttpTests[Identity]
     with SecuredMcpServerTests[Identity]
     with SecuredMcpServerStreamingTests[Identity]
     with SyncToFuture:

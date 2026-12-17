@@ -35,7 +35,8 @@ private[transport] def respondWithEventStream[F[_], Caps](
     headers: Seq[Header],
     backend: ServerStreamingHttpTransport[F, Caps],
     rejection: => Option[McpResponse],
-    listen: => Option[ListenRequest[F]]
+    listen: => Option[ListenRequest[F]],
+    awaitFirst: => Boolean
 )(handle: OutboundSink[F] => F[McpResponse])(using m: MonadError[F]): F[Either[JsonRejection, (StatusCode, backend.EventStream)]] =
   if !originAllowed(originCheck, headers) then m.unit(Right((StatusCode.Forbidden, backend.emptyStream)))
   else
@@ -44,10 +45,10 @@ private[transport] def respondWithEventStream[F[_], Caps](
       case None           =>
         listen match
           case Some(request) => m.unit(Right((StatusCode.Ok, backend.subscriptionStream(request))))
-          case None          => backend.eventStream(handle).map(_.map(events => (StatusCode.Ok, events)))
+          case None          => backend.eventStream(handle, awaitFirst).map(_.map(events => (StatusCode.Ok, events)))
 
 /** The plain JSON error to send instead of an event stream, when the handler ends with an error which has its own HTTP status (for example
-  * a `-32021`) before it sends any message.
+  * a `-32021`) before it sends any message; see [[ServerStreamingHttpTransport.eventStream]].
   */
 private[server] def plainJsonError(response: McpResponse): Option[(StatusCode, Json)] = response match
   case McpResponse.JsonError(status, json) => Some((status, json))

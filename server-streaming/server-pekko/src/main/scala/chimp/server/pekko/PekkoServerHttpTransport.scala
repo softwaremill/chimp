@@ -16,7 +16,7 @@ import sttp.tapir.server.pekkohttp.PekkoServerSentEvents
 import sttp.tapir.{streamTextBody, CodecFormat, StreamBodyIO}
 
 import java.nio.charset.StandardCharsets
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success, Try}
 
 final class PekkoServerHttpTransport(
@@ -40,7 +40,10 @@ final class PekkoServerHttpTransport(
 
   val emptyStream: EventStream = Source.empty[ServerSentEvent]
 
-  def eventStream(handle: OutboundSink[Future] => Future[McpResponse]): Future[Either[(StatusCode, Json), EventStream]] =
+  def eventStream(
+      handle: OutboundSink[Future] => Future[McpResponse],
+      awaitFirst: Boolean
+  ): Future[Either[(StatusCode, Json), EventStream]] =
     val (queue, outbound) =
       Source.queue[Outbound](outboundBufferSize, OverflowStrategy.backpressure, maxConcurrentSends).preMaterialize()
     val sink = new OutboundSink[Future]:
@@ -52,23 +55,32 @@ final class PekkoServerHttpTransport(
         case Failure(t)        =>
           log.warn("Failed to handle the JSON-RPC message", t)
           queue.complete()
-    outbound
-      .prefixAndTail(1)
-      .runWith(Sink.head)
-      .map: (first, rest) =>
-        val stream = (Source(first) ++ rest)
-          .mapConcat:
-            case Outbound.Message(json)   => List(json)
-            case Outbound.Final(response) => response.body.toList
-          .map(json => ServerSentEvent(data = Some(json.noSpaces)))
-        first.headOption match
-          case Some(Outbound.Final(response)) =>
+    if !awaitFirst then Future.successful(Right(events(outbound)))
+    else
+      val split = outbound.prefixAndTail(1).runWith(Sink.head)
+      val waitEnded = Promise[Option[(Seq[Outbound], Source[Outbound, NotUsed])]]()
+      val timer = mat.scheduleOnce(ServerStreamingHttpTransport.FirstMessageWait, () => { val _ = waitEnded.trySuccess(None) })
+      split.onComplete { _ =>
+        val _ = timer.cancel()
+      }
+      val stream = events(Source.futureSource(split.map((first, rest) => Source(first) ++ rest)))
+      Future
+        .firstCompletedOf(List(split.map(Some(_)), waitEnded.future))
+        .map:
+          case Some((Seq(Outbound.Final(response)), rest)) =>
             plainJsonError(response) match
               case Some(error) =>
                 val _ = rest.runWith(Sink.ignore)
                 Left(error)
               case None => Right(stream)
           case _ => Right(stream)
+
+  private def events(outbound: Source[Outbound, ?]): EventStream =
+    outbound
+      .mapConcat:
+        case Outbound.Message(json)   => List(json)
+        case Outbound.Final(response) => response.body.toList
+      .map(json => ServerSentEvent(data = Some(json.noSpaces)))
 
   private[server] def subscriptionStream(listen: ListenRequest[Future]): EventStream =
     Source

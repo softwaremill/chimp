@@ -10,6 +10,8 @@ import sttp.monad.MonadError
 import sttp.monad.syntax.*
 import sttp.tapir.docs.apispec.schema.TapirSchemaToJsonSchema
 
+import scala.util.control.NonFatal
+
 enum McpResponse:
   case JsonResponse(json: Json)
   case JsonError(status: StatusCode, json: Json)
@@ -88,7 +90,12 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
           case None            =>
             val isModern = isModernRequest(params, headers)
             val info = requestInfo(params, headers, isModern)
-            dispatch(method, params, id, headers, () => makeContext(info), isModern)
+            summon[MonadError[F]]
+              .suspend(dispatch(method, params, id, headers, () => makeContext(info), isModern))
+              .handleError { case NonFatal(e) =>
+                logger.warn(s"Failed to handle the JSON-RPC request (id=$id, method=$method)", e)
+                jsonResponse(protocolError(id, JSONRPCErrorCodes.InternalError.code, "Internal error")).unit
+              }
       case Right(notification: JSONRPCMessage.Notification) =>
         logger.debug(s"Received notification: ${notification.method}")
         McpResponse.EmptyAcceptResponse.unit
@@ -259,6 +266,15 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
             )
           )
         case _ => None
+
+  /** Whether the handler may end `request` with an error which has its own HTTP status: a modern request which can end with an
+    * input-required result, which gets a `-32021` with HTTP 400 when the client lacks a capability. Runs no tool logic.
+    */
+  def mayEndWithHttpError(request: Json, headers: Seq[Header]): Boolean =
+    request.as[JSONRPCMessage] match
+      case Right(JSONRPCMessage.Request(_, method, params: Option[Json], _)) =>
+        inputRequiredMethods.contains(method) && isModernRequest(params, headers)
+      case _ => false
 
   /** Parses `request` and returns the rejection for an invalid (modern) request, or `None`; runs no tool logic. */
   def validateRequest(request: Json, headers: Seq[Header]): Option[McpResponse] =

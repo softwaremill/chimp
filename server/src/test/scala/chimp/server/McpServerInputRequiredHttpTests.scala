@@ -10,10 +10,14 @@ import sttp.monad.syntax.*
 import sttp.tapir.Schema
 
 import java.net.URI
+import java.util.concurrent.atomic.AtomicBoolean
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.nio.charset.StandardCharsets
 import scala.concurrent.Future
 
-/** Input-required outcomes over Streamable HTTP, where an error with its own HTTP status must not hide in a 200 event stream. */
+/** Input-required outcomes over Streamable HTTP, where an error with its own HTTP status must not hide in a 200 event stream; and the wait
+  * for the handler's first message, which decides between a plain JSON error and an event stream.
+  */
 trait McpServerInputRequiredHttpTests[F[_]] extends AsyncFlatSpec with Matchers:
   this: ToFuture[F] =>
 
@@ -40,10 +44,31 @@ trait McpServerInputRequiredHttpTests[F[_]] extends AsyncFlatSpec with Matchers:
           .input[NoInput]
           .streamingServerLogic[F]((_, ctx, _) => ctx.reportProgress(50, Some(100)).map(_ => InputRequired("q" -> sampling)))
       )
+      .addTool(
+        tool("slow")
+          .input[NoInput]
+          .serverLogic[F]((_, _) =>
+            sleep(slowToolMillis).map: _ =>
+              slowToolFinished.set(true)
+              ToolResult.text("slow done")
+          )
+      )
+      .addTool(
+        tool("fail")
+          .input[NoInput]
+          .serverLogic[F]((_, _) => monad.eval[ToolResult[NoStructuredOutput] | InputRequired](throw new RuntimeException("tool failed")))
+      )
+
+  // longer than the transport's wait for the first message
+  private val slowToolMillis = 3000L
+  private val slowToolFinished = AtomicBoolean(false)
 
   private val httpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()
 
   private def callTool(uri: URI, name: String, capabilities: Json): HttpResponse[String] =
+    httpClient.send(toolCallRequest(uri, name, capabilities), HttpResponse.BodyHandlers.ofString())
+
+  private def toolCallRequest(uri: URI, name: String, capabilities: Json): HttpRequest =
     val meta = Json.obj(
       ProtocolMeta.ProtocolVersionKey -> "2026-07-28".asJson,
       ProtocolMeta.ClientCapabilities -> capabilities,
@@ -55,7 +80,7 @@ trait McpServerInputRequiredHttpTests[F[_]] extends AsyncFlatSpec with Matchers:
       "method" -> "tools/call".asJson,
       "params" -> Json.obj("name" -> name.asJson, "arguments" -> Json.obj(), "_meta" -> meta)
     )
-    val request = HttpRequest
+    HttpRequest
       .newBuilder(uri)
       .header("Content-Type", "application/json")
       .header("Accept", "application/json, text/event-stream")
@@ -64,12 +89,13 @@ trait McpServerInputRequiredHttpTests[F[_]] extends AsyncFlatSpec with Matchers:
       .header("Mcp-Name", name)
       .POST(HttpRequest.BodyPublishers.ofString(body.noSpaces))
       .build()
-    httpClient.send(request, HttpResponse.BodyHandlers.ofString())
 
   private def contentType(response: HttpResponse[String]): String = response.headers().firstValue("Content-Type").orElse("")
 
-  private def events(response: HttpResponse[String]): List[Json] =
-    response.body().linesIterator.collect { case s"data:$data" => parser.parse(data.trim).toOption }.flatten.toList
+  private def events(response: HttpResponse[String]): List[Json] = events(response.body())
+
+  private def events(body: String): List[Json] =
+    body.linesIterator.collect { case s"data:$data" => parser.parse(data.trim).toOption }.flatten.toList
 
   "a streaming HTTP server" should "send an input-required result on the event stream" in:
     withStreamingHttpEndpoint(inputRequiredServer): uri =>
@@ -97,3 +123,22 @@ trait McpServerInputRequiredHttpTests[F[_]] extends AsyncFlatSpec with Matchers:
       messages.map(_.hcursor.get[String]("method").toOption) shouldBe List(Some("notifications/progress"), None)
       messages.lastOption.flatMap(_.hcursor.downField("error").get[Int]("code").toOption) shouldBe
         Some(JSONRPCErrorCodes.MissingRequiredClientCapability.code)
+
+  it should "open the event stream before a slow handler ends, when it sends no message" in:
+    withStreamingHttpEndpoint(inputRequiredServer): uri =>
+      slowToolFinished.set(false)
+      val response = httpClient.send(toolCallRequest(uri, "slow", Json.obj()), HttpResponse.BodyHandlers.ofInputStream())
+      val finishedBeforeHeaders = slowToolFinished.get()
+      val body = String(response.body().readAllBytes(), StandardCharsets.UTF_8)
+      finishedBeforeHeaders shouldBe false
+      response.statusCode() shouldBe 200
+      response.headers().firstValue("Content-Type").orElse("") should include("text/event-stream")
+      val text = events(body).flatMap(_.hcursor.downField("result").downField("content").downArray.get[String]("text").toOption)
+      text shouldBe List("slow done")
+
+  it should "answer a failed handler with a -32603 error" in:
+    withStreamingHttpEndpoint(inputRequiredServer): uri =>
+      val response = callTool(uri, "fail", Json.obj())
+      response.statusCode() shouldBe 200
+      events(response).map(_.hcursor.downField("error").get[Int]("code").toOption) shouldBe
+        List(Some(JSONRPCErrorCodes.InternalError.code))

@@ -11,7 +11,7 @@ import sttp.model.sse.ServerSentEvent
 import sttp.tapir.*
 import sttp.tapir.ztapir.ZioServerSentEvents
 import zio.stream.{Stream, ZStream}
-import zio.{Queue, Task, ZIO}
+import zio.{Duration, Queue, Task, ZIO}
 
 import java.nio.charset.StandardCharsets
 
@@ -26,29 +26,45 @@ final class ZioServerHttpTransport(path: List[String]) extends ServerStreamingHt
 
   val emptyStream: EventStream = ZStream.empty
 
-  def eventStream(handle: OutboundSink[Task] => Task[McpResponse]): Task[Either[(StatusCode, Json), EventStream]] =
+  def eventStream(handle: OutboundSink[Task] => Task[McpResponse], awaitFirst: Boolean): Task[Either[(StatusCode, Json), EventStream]] =
+    if awaitFirst then awaitingStream(handle)
+    else
+      // the handler runs in the stream's scope, so it stops when the stream ends
+      ZIO.succeed(Right(ZStream.unwrapScoped {
+        for
+          queue <- Queue.unbounded[Outbound]
+          _ <- runHandler(handle, queue).forkScoped
+        yield events(ZStream.fromQueue(queue))
+      }))
+
+  /** Starts the handler before the stream, to get its first message. Until the stream runs, only this request's fiber stops the handler. */
+  private def awaitingStream(handle: OutboundSink[Task] => Task[McpResponse]): Task[Either[(StatusCode, Json), EventStream]] =
     for
       queue <- Queue.unbounded[Outbound]
-      sink = new OutboundSink[Task]:
-        def send(message: JSONRPCMessage): Task[Unit] =
-          queue.offer(Outbound.Message(message.asJson)).unit
-      worker <- handle(sink)
-        .flatMap(response => queue.offer(Outbound.Final(response)))
-        .catchAllCause(cause => ZIO.logWarningCause("Failed to handle the JSON-RPC message", cause))
-        .ensuring(queue.offer(Outbound.Close))
-        .forkDaemon
-      first <- queue.take
+      worker <- runHandler(handle, queue).forkDaemon
+      first <- queue.take.timeout(Duration.fromScala(ServerStreamingHttpTransport.FirstMessageWait)).onInterrupt(worker.interrupt)
     yield
-      val stream = (ZStream.succeed(first) ++ ZStream.fromQueue(queue))
-        .collectWhile:
-          case Outbound.Message(json)   => Some(json)
-          case Outbound.Final(response) => response.body
-        .collectSome
-        .map(json => ServerSentEvent(data = Some(json.noSpaces)))
-        .ensuring(worker.interrupt)
+      val stream = events(ZStream.fromIterable(first) ++ ZStream.fromQueue(queue)).ensuring(worker.interrupt)
       first match
-        case Outbound.Final(response) => plainJsonError(response).toLeft(stream)
-        case _                        => Right(stream)
+        case Some(Outbound.Final(response)) => plainJsonError(response).toLeft(stream)
+        case _                              => Right(stream)
+
+  private def runHandler(handle: OutboundSink[Task] => Task[McpResponse], queue: Queue[Outbound]): Task[Unit] =
+    val sink = new OutboundSink[Task]:
+      def send(message: JSONRPCMessage): Task[Unit] = queue.offer(Outbound.Message(message.asJson)).unit
+    handle(sink)
+      .flatMap(response => queue.offer(Outbound.Final(response)))
+      .catchAllCause(cause => ZIO.logWarningCause("Failed to handle the JSON-RPC message", cause))
+      .ensuring(queue.offer(Outbound.Close))
+      .unit
+
+  private def events(outbound: ZStream[Any, Nothing, Outbound]): EventStream =
+    outbound
+      .collectWhile:
+        case Outbound.Message(json)   => Some(json)
+        case Outbound.Final(response) => response.body
+      .collectSome
+      .map(json => ServerSentEvent(data = Some(json.noSpaces)))
 
   /** The queue is not shut down when the stream ends: a publisher may still be offering to it, and would be interrupted. */
   private[server] def subscriptionStream(listen: ListenRequest[Task]): EventStream =

@@ -67,4 +67,4 @@ chimp applies these rules, so a handler does not have to:
 
 An `InputRequired` always has at least one input request or a request state. Only `tools/call`, `prompts/get` and `resources/read` can end with it.
 
-On a streaming HTTP server, chimp opens the event stream when the handler sends its first message. If the handler ends with the `-32021` before it sends a message, chimp sends a plain JSON error with HTTP `400`. If the handler already sent a message, for example a progress notification, the `-32021` is the last message on the event stream.
+On a streaming HTTP server, chimp waits up to 1 second for the handler's first message before it opens the event stream. This applies only to a modern `tools/call`, `prompts/get` or `resources/read`. If the handler ends with the `-32021` in that time, chimp sends a plain JSON error with HTTP `400`. If the handler already sent a message, for example a progress notification, or the wait ended, the `-32021` is the last message on the event stream. The wait is short, so a slow handler does not run into the HTTP server's request timeout.

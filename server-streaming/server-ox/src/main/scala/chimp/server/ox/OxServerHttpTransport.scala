@@ -7,8 +7,8 @@ import io.circe.Json
 import io.circe.syntax.*
 import ox.*
 import org.slf4j.LoggerFactory
-import ox.channels.{Channel, ChannelClosed}
-import ox.flow.Flow
+import ox.channels.{selectOrClosedWithin, Channel}
+import ox.flow.{Flow, FlowEmit}
 import sttp.model.StatusCode
 import sttp.model.sse.ServerSentEvent
 import sttp.shared.Identity
@@ -28,36 +28,60 @@ final class OxServerHttpTransport(path: List[String]) extends ServerStreamingHtt
 
   val emptyStream: EventStream = Flow.empty
 
-  def eventStream(handle: OutboundSink[Identity] => McpResponse): Either[(StatusCode, Json), Flow[ServerSentEvent]] =
+  def eventStream(handle: OutboundSink[Identity] => McpResponse, awaitFirst: Boolean): Either[(StatusCode, Json), Flow[ServerSentEvent]] =
+    if awaitFirst then awaitingStream(handle)
+    else
+      // the handler runs in the stream's scope, so it stops when the stream ends
+      Right(Flow.usingEmit: emit =>
+        supervised:
+          val outbound = Channel.buffered[Outbound](64)
+          forkDiscard(runHandler(handle, outbound))
+          outbound.foreach(emitBody(emit)))
+
+  /** Starts the handler before the stream, to get its first message. Until the stream runs, only this request's thread stops the handler.
+    */
+  private def awaitingStream(handle: OutboundSink[Identity] => McpResponse): Either[(StatusCode, Json), Flow[ServerSentEvent]] =
     val outbound = Channel.buffered[Outbound](64)
+    val worker = oxThreadFactory.newThread(() => runHandler(handle, outbound))
+    worker.start()
+    def stop(): Unit =
+      outbound.doneOrClosed().discard
+      worker.interrupt()
+    def stream(first: Option[Outbound]): Flow[ServerSentEvent] =
+      Flow.usingEmit: emit =>
+        try
+          first.foreach(emitBody(emit))
+          outbound.foreach(emitBody(emit))
+        finally stop()
+    val first =
+      try selectOrClosedWithin(ServerStreamingHttpTransport.FirstMessageWait, WaitEnded)(outbound)
+      catch
+        case e: InterruptedException =>
+          stop()
+          throw e
+    first match
+      case first @ Outbound.Final(response) => plainJsonError(response).toLeft(stream(Some(first)))
+      case first: Outbound                  => Right(stream(Some(first)))
+      case _                                => Right(stream(None))
+
+  private def runHandler(handle: OutboundSink[Identity] => McpResponse, outbound: Channel[Outbound]): Unit =
     val sink = new OutboundSink[Identity]:
       def send(message: JSONRPCMessage): Unit = outbound.sendOrClosed(Outbound.Message(message.asJson.deepDropNullValues)).discard
-    val worker = oxThreadFactory.newThread: () =>
-      try outbound.sendOrClosed(Outbound.Final(handle(sink))).discard
-      catch case NonFatal(e) => log.warn("Failed to handle the JSON-RPC message", e)
-      finally outbound.doneOrClosed().discard
-    worker.start()
+    try outbound.sendOrClosed(Outbound.Final(handle(sink))).discard
+    catch
+      case _: InterruptedException => () // the stream ended
+      case NonFatal(e)             => log.warn("Failed to handle the JSON-RPC message", e)
+    finally outbound.doneOrClosed().discard
 
-    def stream(first: Outbound | ChannelClosed): Flow[ServerSentEvent] =
-      Flow.usingEmit: emit =>
-        def emitBody(item: Outbound | ChannelClosed): Unit = item match
-          case Outbound.Message(json)   => emit(ServerSentEvent(data = Some(json.noSpaces)))
-          case Outbound.Final(response) => response.body.foreach(json => emit(ServerSentEvent(data = Some(json.noSpaces))))
-          case _: ChannelClosed         => ()
-        try
-          emitBody(first)
-          outbound.foreach(emitBody)
-        finally
-          outbound.doneOrClosed().discard
-          worker.interrupt()
-
-    outbound.receiveOrClosed() match
-      case first @ Outbound.Final(response) => plainJsonError(response).toLeft(stream(first))
-      case first                            => Right(stream(first))
+  private def emitBody(emit: FlowEmit[ServerSentEvent])(item: Outbound): Unit = item match
+    case Outbound.Message(json)   => emit(ServerSentEvent(data = Some(json.noSpaces)))
+    case Outbound.Final(response) => response.body.foreach(json => emit(ServerSentEvent(data = Some(json.noSpaces))))
 
   private enum Outbound:
     case Message(json: Json)
     case Final(response: McpResponse)
+
+  private case object WaitEnded
 
   private[server] def subscriptionStream(listen: ListenRequest[Identity]): Flow[ServerSentEvent] =
     Flow.usingEmit: emit =>
