@@ -49,11 +49,12 @@ final case class SecuredServerStreamingHttpTransport[F[_], Caps, S, E, P](
           headers,
           backend,
           handler.validateRequest(json, headers),
-          handler.listenRequest(json, headers)
+          handler.listenRequest(json, headers),
+          handler.mayEndWithHttpError(json, headers)
         ) { sink =>
           val makeContext: RequestInfo => SecuredStreamingServerContext[F, P] =
             info => SinkSecuredStreamingServerContext(sink, info, principal)
-          handler.handleJsonRpc(json, headers, makeContext).map(_.body)
+          handler.handleJsonRpc(json, headers, makeContext)
         }.map(_.left.map(Right(_)))
       }
     )
