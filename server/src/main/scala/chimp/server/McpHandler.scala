@@ -4,11 +4,9 @@ import chimp.protocol.*
 import io.circe.*
 import io.circe.syntax.*
 import org.slf4j.LoggerFactory
-import sttp.apispec.circe.*
 import sttp.model.{Header, StatusCode}
 import sttp.monad.MonadError
 import sttp.monad.syntax.*
-import sttp.tapir.docs.apispec.schema.TapirSchemaToJsonSchema
 
 import scala.util.control.NonFatal
 
@@ -46,17 +44,13 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
   private val hasPrompts = server.prompts.nonEmpty
   private val toolDefinitions = server.tools.map(toolToDefinition)
 
-  private def toJsonSchema(toolSchema: ToolSchema): Json = toolSchema match
-    case ToolSchema.Derived(schema) =>
-      val base = TapirSchemaToJsonSchema(schema, markOptionsAsNullable = false)
-      (if server.showJsonSchemaMetadata then base else base.copy($schema = None)).asJson
-    case ToolSchema.Raw(json) => json
+  private def toJsonSchema(toolSchema: ToolSchema): Json = McpHeaders.render(toolSchema, server.showJsonSchemaMetadata)
 
   private def toolToDefinition(tool: ServerTool[?, ?, F, C]): ToolDefinition =
     ToolDefinition(
       name = tool.name,
       description = tool.description,
-      inputSchema = toJsonSchema(tool.inputSchema),
+      inputSchema = McpHeaders.annotated(toJsonSchema(tool.inputSchema), tool.mcpHeaders).getOrElse(toJsonSchema(tool.inputSchema)),
       outputSchema = tool.outputSchema.map(toJsonSchema),
       annotations = tool.annotations
         .map(annotation =>
@@ -91,7 +85,7 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
             val isModern = isModernRequest(params, headers)
             val info = requestInfo(params, headers, isModern)
             summon[MonadError[F]]
-              .suspend(dispatch(method, params, id, headers, () => makeContext(info), isModern))
+              .suspend(dispatch(method, params, id, headers, info, makeContext, isModern))
               .handleError { case NonFatal(e) =>
                 logger.warn(s"Failed to handle the JSON-RPC request (id=$id, method=$method)", e)
                 jsonResponse(protocolError(id, JSONRPCErrorCodes.InternalError.code, "Internal error")).unit
@@ -108,7 +102,8 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
       params: Option[Json],
       id: RequestId,
       headers: Seq[Header],
-      makeContext: () => C,
+      info: RequestInfo,
+      makeContext: RequestInfo => C,
       isModern: Boolean
   )(using MonadError[F]): F[McpResponse] =
     def wrap(cacheHints: Option[CacheHints])(message: JSONRPCMessage): JSONRPCMessage = message match
@@ -128,7 +123,7 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
       case "tools/list" =>
         jsonResponse(wrap(cacheHints)(JSONRPCMessage.Response(id = id, result = ListToolsResponse(toolDefinitions).asJson))).unit
       case "tools/call" =>
-        handleToolsCall(params, id, headers, makeContext, isModern).map(reply(None))
+        handleToolsCall(params, id, headers, info, makeContext, isModern).map(reply(None))
       case "resources/list" if hasResources =>
         jsonResponse(
           wrap(cacheHints)(JSONRPCMessage.Response(id = id, result = ListResourcesResult(server.resources.map(_.definition)).asJson))
@@ -140,7 +135,7 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
           )
         ).unit
       case "resources/read" if hasResources =>
-        handleResourcesRead(params, id, headers, makeContext, isModern).map(reply(cacheHints))
+        handleResourcesRead(params, id, headers, info, makeContext, isModern).map(reply(cacheHints))
       case "resources/subscribe" if server.subscriptions.isDefined =>
         handleSubscribe(params, id, subscribe = true).map(jsonResponse)
       case "resources/unsubscribe" if server.subscriptions.isDefined =>
@@ -150,7 +145,7 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
           wrap(cacheHints)(JSONRPCMessage.Response(id = id, result = ListPromptsResult(server.prompts.map(_.definition)).asJson))
         ).unit
       case "prompts/get" if hasPrompts =>
-        handlePromptsGet(params, id, headers, makeContext, isModern).map(reply(None))
+        handlePromptsGet(params, id, headers, info, makeContext, isModern).map(reply(None))
       case "completion/complete" if server.completion.isDefined =>
         handleComplete(params, id).map(wrap(None)).map(jsonResponse)
       case "logging/setLevel" if server.loggingLevel.isDefined =>
@@ -374,19 +369,30 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
   // SEP-2243: the body field that the `Mcp-Name` header must mirror, per method
   private val nameFields: Map[String, String] = Map("tools/call" -> "name", "prompts/get" -> "name", "resources/read" -> "uri")
 
-  /** SEP-2243 standard request headers: `Mcp-Method` must equal the body method, and `Mcp-Name` must equal the method's name-shaped body
-    * field ([[nameFields]]); values are case-sensitive, surrounding whitespace is ignored. A missing or mismatched header is a `-32020`
-    * HeaderMismatch with HTTP 400.
+  private val headerParams: Map[String, List[McpHeader]] =
+    toolDefinitions.map(definition => definition.name -> McpHeaders.params(definition.inputSchema)).toMap
+
+  /** SEP-2243 request headers: `Mcp-Method` must equal the body method, `Mcp-Name` the method's name-shaped body field ([[nameFields]]),
+    * and on `tools/call` each `Mcp-Param-{name}` the argument its tool marks with `x-mcp-header`. Values are case-sensitive, surrounding
+    * whitespace is ignored, and `Mcp-Name` and `Mcp-Param-*` values are compared after decoding the Base64 sentinel form. A missing,
+    * malformed or mismatched header is a `-32020` HeaderMismatch with HTTP 400.
     */
   private def headerValidationError(method: String, params: Option[Json], headers: Seq[Header], id: RequestId): Option[McpResponse] =
     def header(name: String): Option[String] = headers.collectFirst { case h if h.name.equalsIgnoreCase(name) => h.value.trim }
-    def mismatch(message: String) = Some(jsonError(id, StatusCode.BadRequest, JSONRPCErrorCodes.HeaderMismatch.code, message))
     val nameField = nameFields.get(method)
     val bodyName = nameField.flatMap(field => params.flatMap(_.hcursor.get[String](field).toOption))
-    if !header("Mcp-Method").contains(method) then mismatch("Mcp-Method header missing or does not match the request method")
-    else if bodyName.exists(name => !header("Mcp-Name").contains(name)) then
-      mismatch(s"Mcp-Name header missing or does not match params.${nameField.getOrElse("name")}")
-    else None
+    val nameError = bodyName.flatMap: name =>
+      header("Mcp-Name").map(McpHeaders.decode) match
+        case None                                => Some("Mcp-Name header missing")
+        case Some(Left(problem))                 => Some(s"Mcp-Name header $problem")
+        case Some(Right(value)) if value != name => Some(s"Mcp-Name header does not match params.${nameField.getOrElse("name")}")
+        case Some(Right(_))                      => None
+    val toolHeaders = Option.when(method == "tools/call")(bodyName.flatMap(headerParams.get)).flatten.getOrElse(Nil)
+    val arguments = params.flatMap(_.hcursor.downField("arguments").focus)
+    val message =
+      if !header("Mcp-Method").contains(method) then Some("Mcp-Method header missing or does not match the request method")
+      else nameError.orElse(McpHeaders.mismatch(toolHeaders, arguments, header))
+    message.map(jsonError(id, StatusCode.BadRequest, JSONRPCErrorCodes.HeaderMismatch.code, _))
 
   private val serverImplementation: Implementation = Implementation(server.name, server.version)
   private val serverInfoJson: Json = serverImplementation.asJson
@@ -453,9 +459,14 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
   private def handleDiscover(id: RequestId): JSONRPCMessage.Response =
     JSONRPCMessage.Response(id = id, result = discoverResult.asJson)
 
-  private def handleToolsCall(params: Option[Json], id: RequestId, headers: Seq[Header], makeContext: () => C, isModern: Boolean)(using
-      MonadError[F]
-  ): F[Reply] =
+  private def handleToolsCall(
+      params: Option[Json],
+      id: RequestId,
+      headers: Seq[Header],
+      info: RequestInfo,
+      makeContext: RequestInfo => C,
+      isModern: Boolean
+  )(using MonadError[F]): F[Reply] =
     val name = params.flatMap(_.hcursor.downField("name").as[String].toOption)
     val arguments = params.flatMap(_.hcursor.downField("arguments").focus).getOrElse(Json.obj())
     name match
@@ -464,12 +475,12 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
           case Some(tool) =>
             tool.inputDecoder.decodeJson(arguments) match
               case Right(input) =>
-                val context = makeContext()
-                tool
-                  .logic(input, context, headers)
-                  .map:
-                    case outcome: InputRequired => inputRequiredReply(id, outcome, context.request, isModern)
-                    case result: ToolResult[?]  => Right(toolCallResponse(id, result))
+                withContext(id, "tools/call", name, arguments, info, makeContext): (context, sign) =>
+                  tool
+                    .logic(input, context, headers)
+                    .map:
+                      case outcome: InputRequired => inputRequiredReply(id, sign(outcome), context.request, isModern)
+                      case result: ToolResult[?]  => Right(toolCallResponse(id, result))
               case Left(decodingError) =>
                 val snippet = arguments.noSpaces.take(200)
                 failed(
@@ -484,6 +495,28 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
         failed(protocolError(id, JSONRPCErrorCodes.InvalidParams.code, "Missing tool name"))
 
   private def failed(error: JSONRPCMessage)(using MonadError[F]): F[Reply] = (Right(error): Reply).unit
+
+  /** Runs `run` with the handler's context, and with how to sign the request state of its outcome. With a [[RequestStateSigner]], the
+    * request state of a retry is verified first, and the handler sees the original state; a state which fails verification is a `-32602`
+    * with HTTP 400, and the handler does not run.
+    */
+  private def withContext(id: RequestId, method: String, target: String, arguments: Json, info: RequestInfo, makeContext: RequestInfo => C)(
+      run: (C, InputRequired => InputRequired) => F[Reply]
+  )(using MonadError[F]): F[Reply] =
+    server.requestStateSigner match
+      case None         => run(makeContext(info), identity)
+      case Some(signer) =>
+        val context = makeContext(info)
+        val owner = server.requestStateOwner(context)
+        val request = Json.arr(method.asJson, target.asJson, RequestStateSigner.digest(arguments).asJson, owner.asJson)
+        val sign: InputRequired => InputRequired = _.mapRequestState(signer.sign(_, request))
+        info.requestState.map(signer.verify(_, request)) match
+          case None                => run(context, sign)
+          case Some(Right(state))  => run(makeContext(info.copy(requestState = Some(state))), sign)
+          case Some(Left(problem)) =>
+            (Left(
+              jsonError(id, StatusCode.BadRequest, JSONRPCErrorCodes.InvalidParams.code, s"Invalid requestState: $problem")
+            ): Reply).unit
 
   private def toolCallResponse(id: RequestId, result: ToolResult[?]): JSONRPCMessage =
     // for backwards compatibility, structured output is serialized into a text block, unless the tool returned content of its own
@@ -503,28 +536,29 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
       params: Option[Json],
       id: RequestId,
       headers: Seq[Header],
-      makeContext: () => C,
+      info: RequestInfo,
+      makeContext: RequestInfo => C,
       isModern: Boolean
   )(using MonadError[F]): F[Reply] =
     decodeReplyParams[ReadResourceParams](params, id): params =>
-      val context = makeContext()
-      val respond = resourceReadReply(id, params.uri, context.request, isModern)
-      resourcesByUri.get(params.uri) match
-        case Some(resource) => resource.read(context, headers).map(respond)
-        case None           =>
-          server.resourceTemplates.iterator
-            .map(template => (template, template.matcher.matchUri(params.uri)))
-            .collectFirst { case (template, Some(vars)) => template.read(vars, params.uri, context, headers) } match
-            case Some(result) => result.map(respond)
-            case None         =>
-              failed(
-                protocolError(
-                  id,
-                  JSONRPCErrorCodes.ResourceNotFound.code,
-                  s"Resource not found: ${params.uri}",
-                  Some(Json.obj("uri" -> Json.fromString(params.uri)))
+      withContext(id, "resources/read", params.uri, Json.obj(), info, makeContext): (context, sign) =>
+        val respond = resourceReadReply(id, params.uri, context.request, isModern, sign)
+        resourcesByUri.get(params.uri) match
+          case Some(resource) => resource.read(context, headers).map(respond)
+          case None           =>
+            server.resourceTemplates.iterator
+              .map(template => (template, template.matcher.matchUri(params.uri)))
+              .collectFirst { case (template, Some(vars)) => template.read(vars, params.uri, context, headers) } match
+              case Some(result) => result.map(respond)
+              case None         =>
+                failed(
+                  protocolError(
+                    id,
+                    JSONRPCErrorCodes.ResourceNotFound.code,
+                    s"Resource not found: ${params.uri}",
+                    Some(Json.obj("uri" -> Json.fromString(params.uri)))
+                  )
                 )
-              )
 
   private def decodeReplyParams[P: Decoder](params: Option[Json], id: RequestId)(f: P => F[Reply])(using MonadError[F]): F[Reply] =
     params.flatMap(_.as[P].toOption) match
@@ -538,11 +572,11 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
       case Some(params) => f(params)
       case None         => protocolError(id, JSONRPCErrorCodes.InvalidParams.code, "Invalid or missing params").unit
 
-  private def resourceReadReply(id: RequestId, uri: String, info: RequestInfo, isModern: Boolean)(
+  private def resourceReadReply(id: RequestId, uri: String, info: RequestInfo, isModern: Boolean, sign: InputRequired => InputRequired)(
       outcome: Either[ResourceError, List[ResourceContents]] | InputRequired
   ): Reply =
     outcome match
-      case required: InputRequired => inputRequiredReply(id, required, info, isModern)
+      case required: InputRequired => inputRequiredReply(id, sign(required), info, isModern)
       case Right(contents)         => Right(JSONRPCMessage.Response(id = id, result = ReadResourceResult(contents).asJson))
       case Left(error)             =>
         Right(
@@ -565,18 +599,20 @@ private[server] class McpHandler[F[_], C <: ServerContext[F]](server: McpServerD
       params: Option[Json],
       id: RequestId,
       headers: Seq[Header],
-      makeContext: () => C,
+      info: RequestInfo,
+      makeContext: RequestInfo => C,
       isModern: Boolean
   )(using MonadError[F]): F[Reply] =
     decodeReplyParams[GetPromptParams](params, id): params =>
       promptsByName.get(params.name) match
         case Some(prompt) =>
-          val context = makeContext()
-          prompt
-            .logic(params.arguments.getOrElse(Map.empty), context, headers)
-            .map:
-              case outcome: InputRequired  => inputRequiredReply(id, outcome, context.request, isModern)
-              case result: GetPromptResult => Right(JSONRPCMessage.Response(id = id, result = result.asJson))
+          val arguments = params.arguments.getOrElse(Map.empty)
+          withContext(id, "prompts/get", params.name, arguments.asJson, info, makeContext): (context, sign) =>
+            prompt
+              .logic(arguments, context, headers)
+              .map:
+                case outcome: InputRequired  => inputRequiredReply(id, sign(outcome), context.request, isModern)
+                case result: GetPromptResult => Right(JSONRPCMessage.Response(id = id, result = result.asJson))
         case None => failed(protocolError(id, JSONRPCErrorCodes.InvalidParams.code, s"Unknown prompt: ${params.name}"))
 
   private def handleComplete(params: Option[Json], id: RequestId)(using MonadError[F]): F[JSONRPCMessage] =
