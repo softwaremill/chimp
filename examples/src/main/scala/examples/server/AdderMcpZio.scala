@@ -1,5 +1,5 @@
 //> using dep com.softwaremill.chimp::chimp-server:0.6.0
-//> using dep com.softwaremill.sttp.tapir::tapir-zio-http-server:1.11.50
+//> using dep com.softwaremill.sttp.tapir::tapir-zio-http-server:1.14.2
 //> using dep ch.qos.logback:logback-classic:1.5.20
 
 package examples.server
